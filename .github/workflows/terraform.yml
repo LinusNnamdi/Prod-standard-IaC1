@@ -1,0 +1,272 @@
+name: terraform deployment
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write # required for OIDC
+  contents: read
+
+concurrency:
+  group: terraform-eks
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TF_VERSION: ${{ vars.TF_VERSION || '>= 1.11.0' }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_BACKEND_BUCKET: ${{ vars.TF_BACKEND_BUCKET || secrets.TF_BACKEND_BUCKET }}
+  TF_BACKEND_KEY: ${{ vars.TF_BACKEND_KEY || 'eks/terraform.tfstate' }}
+  TF_BACKEND_REGION: ${{ vars.TF_BACKEND_REGION || vars.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  init:
+    name: terraform init & validate
+    if: ${{ github.event.inputs.destroy != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init (dynamic backend)
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=${{ env.TF_BACKEND_KEY }}" \
+            -backend-config="region=${{ env.TF_BACKEND_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: terraform fmt
+        run: terraform fmt -recursive
+
+      - name: terraform validate
+        run: terraform validate
+
+  # ---------------------------------------------------------------------------
+  tfsec:
+    name: security scan (tfsec)
+    needs: [init]
+    if: ${{ github.event.inputs.destroy != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          soft_fail: true
+
+  # ---------------------------------------------------------------------------
+  sonar-scan:
+    name: security scan (SonarQube)
+    needs: [init]
+    if: ${{ github.event.inputs.destroy != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        continue-on-error: true
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }} #? Self host use,  https://sonarqube.yourdomain.com, or https://sonarcloud.io if u are using sonarqube cloud.
+        with:
+          args: >
+            -Dsonar.projectKey=terraform-infra
+            -Dsonar.projectName="Terraform Infra"
+            -Dsonar.exclusions=**/.terraform/**,**/*.tfstate,**/*.pem
+            -Dsonar.qualitygate.wait=true
+
+  # ---------------------------------------------------------------------------
+  plan-apply:
+    name: terraform plan and apply
+    needs: [tfsec, sonar-scan]
+    if: ${{ github.event.inputs.destroy != 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      # ---- All variables supplied from GitHub (vars = non-secret, secrets = sensitive) ----
+      TF_VAR_aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_VAR_cluster_name: ${{ vars.CLUSTER_NAME || 'pod5-eks' }}
+      TF_VAR_vpc_name: ${{ vars.VPC_NAME || 'pod5-vpc' }}
+      TF_VAR_vpc_cidr: ${{ vars.VPC_CIDR || '10.0.0.0/16' }}
+      TF_VAR_public_subnet_cidrs: ${{ vars.PUBLIC_SUBNET_CIDRS || '["10.0.0.0/24","10.0.1.0/24"]' }}
+      TF_VAR_private_subnet_cidrs: ${{ vars.PRIVATE_SUBNET_CIDRS || '["10.0.2.0/24","10.0.3.0/24"]' }}
+      TF_VAR_security_group_ingress_cidr: ${{ vars.SECURITY_GROUP_INGRESS_CIDR || '0.0.0.0/0' }}
+      TF_VAR_cluster_version: ${{ vars.CLUSTER_VERSION || '' }}
+      TF_VAR_cluster_endpoint_public_access_cidrs: ${{ vars.CLUSTER_ENDPOINT_PUBLIC_ACCESS_CIDRS || '["0.0.0.0/0"]' }}
+      TF_VAR_cluster_admin_arns: ${{ vars.CLUSTER_ADMIN_ARNS || '[]' }}
+      TF_VAR_node_instance_types: ${{ vars.NODE_INSTANCE_TYPES || '["t2.medium"]' }}
+      TF_VAR_node_capacity_type: ${{ vars.NODE_CAPACITY_TYPE || 'SPOT' }}
+      TF_VAR_node_disk_size: ${{ vars.NODE_DISK_SIZE || '20' }}
+      TF_VAR_node_desired_size: ${{ vars.NODE_DESIRED_SIZE || '2' }}
+      TF_VAR_node_min_size: ${{ vars.NODE_MIN_SIZE || '2' }}
+      TF_VAR_node_max_size: ${{ vars.NODE_MAX_SIZE || '5' }}
+      TF_VAR_key_pair_name: ${{ vars.KEY_PAIR_NAME || 'pod5-eks-key' }}
+      TF_VAR_cert_manager_chart_version: ${{ vars.CERT_MANAGER_CHART_VERSION || 'v1.21.2' }}
+      TF_VAR_nginx_ingress_chart_version: ${{ vars.NGINX_INGRESS_CHART_VERSION || '2.7.2' }}
+      TF_VAR_argocd_chart_version: ${{ vars.ARGOCD_CHART_VERSION || '10.10.1' }}
+      TF_VAR_nginx_ingress_replicas: ${{ vars.NGINX_INGRESS_REPLICAS || '1' }}
+      TF_VAR_ingress_class_name: ${{ vars.INGRESS_CLASS_NAME || 'nginx' }}
+      TF_VAR_cluster_issuer_name: ${{ vars.CLUSTER_ISSUER_NAME || 'letsencrypt-prod' }}
+      TF_VAR_letsencrypt_server: ${{ vars.LETSENCRYPT_SERVER || 'https://acme-v02.api.letsencrypt.org/directory' }}
+      TF_VAR_letsencrypt_email: ${{ vars.LETSENCRYPT_EMAIL || secrets.LETSENCRYPT_EMAIL }}
+      TF_VAR_argocd_hostname: ${{ vars.ARGOCD_HOSTNAME || 'argocd.pod5ecomm.store' }}
+      TF_VAR_efs_transition_to_ia: ${{ vars.EFS_TRANSITION_TO_IA || 'AFTER_30_DAYS' }}
+      TF_VAR_kubeconfig_bucket: ${{ vars.KUBECONFIG_BUCKET || vars.TF_BACKEND_BUCKET || secrets.TF_BACKEND_BUCKET }}
+      TF_VAR_kubeconfig_s3_key: ${{ vars.KUBECONFIG_S3_KEY || 'eks/kubeconfig' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=${{ env.TF_BACKEND_KEY }}" \
+            -backend-config="region=${{ env.TF_BACKEND_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: terraform plan
+        run: terraform plan -out=tfplan
+
+      - name: terraform apply
+        run: terraform apply -auto-approve tfplan
+
+  # ---------------------------------------------------------------------------
+  test:
+    name: verify deployment
+    needs: [plan-apply]
+    if: ${{ github.event.inputs.destroy != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Read Terraform outputs
+        id: tf
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=${{ env.TF_BACKEND_KEY }}" \
+            -backend-config="region=${{ env.TF_BACKEND_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+          echo "cluster=$(terraform output -raw eks_cluster_name)" >> "$GITHUB_OUTPUT"
+          echo "kubeconfig_uri=$(terraform output -raw kubeconfig_s3_uri)" >> "$GITHUB_OUTPUT"
+
+      - name: Cluster is ACTIVE
+        run: |
+          status=$(aws eks describe-cluster --name "${{ steps.tf.outputs.cluster }}" --query cluster.status --output text)
+          echo "EKS status: $status"
+          test "$status" = "ACTIVE"
+
+      - name: Connect kubectl
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "${{ steps.tf.outputs.cluster }}"
+
+      - name: Nodes are Ready
+        run: |
+          kubectl wait --for=condition=Ready nodes --all --timeout=300s
+          kubectl get nodes -o wide
+
+      - name: cert-manager is running
+        run: kubectl -n cert-manager rollout status deployment --timeout=300s
+
+      - name: ClusterIssuer is Ready
+        run: |
+          kubectl wait --for=condition=Ready clusterissuer --all --timeout=180s
+          kubectl get clusterissuer
+
+      - name: NGINX ingress controller is running
+        run: kubectl -n nginx-ingress rollout status deployment --timeout=300s
+
+      - name: Load balancer has a hostname
+        run: |
+          lb=$(kubectl -n nginx-ingress get svc nginx-ingress-controller -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          echo "Load balancer: $lb"
+          test -n "$lb"
+
+      - name: Argo CD is running
+        run: |
+          kubectl -n argocd rollout status deployment --timeout=300s
+          kubectl -n argocd rollout status statefulset --timeout=300s
+          kubectl -n argocd get pods
+
+      - name: EFS CSI driver and StorageClass exist
+        run: |
+          kubectl -n kube-system rollout status deployment/efs-csi-controller --timeout=300s
+          kubectl get storageclass efs-sc
+
+      - name: kubeconfig is in S3
+        run: aws s3 ls "${{ steps.tf.outputs.kubeconfig_uri }}"
+
+      # Optional – apply ingress after you have created the DNS CNAME
+      # - name: Apply Argo CD Ingress
+      #   run: |
+      #     kubectl apply -f manifests/argocd-ingress.yaml
+      #     kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
+
+  # ---------------------------------------------------------------------------
+
+  destroy:
+    name: terraform destroy
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_BACKEND_BUCKET }}" \
+            -backend-config="key=${{ env.TF_BACKEND_KEY }}" \
+            -backend-config="region=${{ env.TF_BACKEND_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: terraform destroy
+        run: terraform destroy -auto-approve
